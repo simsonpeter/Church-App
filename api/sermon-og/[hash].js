@@ -4,79 +4,7 @@
  * (never mixed onto this card).
  * Node.js runtime + @vercel/og.
  */
-const REMOTE_SERMONS = "https://raw.githubusercontent.com/simsonpeter/njcbelgium/refs/heads/main/sermons.json";
-const ADMIN_SERMONS = "https://mantledb.sh/v2/njc-belgium-admin-sermons/entries";
-
-async function sha256HexUtf8(str) {
-    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(str)));
-    return Array.from(new Uint8Array(buf))
-        .map(function (b) {
-            return b.toString(16).padStart(2, "0");
-        })
-        .join("");
-}
-
-async function fetchJsonList(url) {
-    try {
-        const r = await fetch(url);
-        if (!r.ok) {
-            return [];
-        }
-        const j = await r.json();
-        if (Array.isArray(j)) {
-            return j;
-        }
-        if (j && Array.isArray(j.entries)) {
-            return j.entries;
-        }
-    } catch (e) {
-        return [];
-    }
-    return [];
-}
-
-async function mergeSermonSources() {
-    const a = await fetchJsonList(REMOTE_SERMONS);
-    const b = await fetchJsonList(ADMIN_SERMONS + "?ts=" + String(Date.now()));
-    const merged = a.concat(b);
-    const seen = {};
-    const out = [];
-    for (let i = 0; i < merged.length; i += 1) {
-        const item = merged[i];
-        if (!item || !item.title) {
-            continue;
-        }
-        const key = item.audioUrl
-            ? "audio:" + item.audioUrl
-            : "title:" + item.title + "|" + String(item.date || "");
-        if (seen[key]) {
-            continue;
-        }
-        seen[key] = true;
-        out.push(item);
-    }
-    return out;
-}
-
-async function findSermonByShareHash(hash) {
-    const list = await mergeSermonSources();
-    const entries = await Promise.all(
-        list.map(async function (item) {
-            const au = String(item.audioUrl || "").trim();
-            if (!au) {
-                return null;
-            }
-            const h = await sha256HexUtf8(au);
-            return h === hash ? item : null;
-        })
-    );
-    for (let i = 0; i < entries.length; i += 1) {
-        if (entries[i]) {
-            return entries[i];
-        }
-    }
-    return null;
-}
+const { findSermon } = require("../../lib/sermon-share");
 
 function trunc(s, max) {
     const t = String(s || "").trim();
@@ -211,7 +139,7 @@ module.exports = async function handler(req, res) {
         ? reactMod.default
         : reactMod;
 
-    const match = await findSermonByShareHash(hash);
+    const match = await findSermon(hash);
     const title = trunc(match ? String(match.title || "").trim() : "Sermon", 140) || "Sermon";
     const subtitle = trunc(match ? String(match.subtitle || "").trim() : "", 200);
     const speaker = match ? String(match.speaker || "").trim() : "";
