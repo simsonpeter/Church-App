@@ -73,6 +73,9 @@
             var playerShareBtn = document.getElementById("sermon-player-share");
             var sermonShareFeedback = document.getElementById("sermon-share-feedback");
             var sermonShareFeedbackTimerId = null;
+            // Keep the selected sermon’s image ready before the user's share gesture.
+            var preparedSermonShare = null;
+            var sermonShareInProgress = false;
             var playerSermonPhoto = document.getElementById("player-sermon-photo");
             var playerSermonSpeaker = document.getElementById("player-sermon-speaker");
             var playerSermonPassage = document.getElementById("player-sermon-passage");
@@ -594,15 +597,7 @@
                 if (!/^[a-f0-9]{64}$/.test(id)) {
                     return "";
                 }
-                try {
-                    var origin = String(window.location.origin || "").replace(/\/$/, "");
-                    if (!origin) {
-                        return "";
-                    }
-                    return origin + "/share/sermon/" + id;
-                } catch (errBuild) {
-                    return "";
-                }
+                return "https://njcapp.vercel.app/share/sermon/" + id;
             }
 
             function getFirestoreForListenStats() {
@@ -908,7 +903,7 @@
                 }
                 var signedIn = isSignedInUser();
                 var hasAudio = Boolean(currentSermon && String(currentSermon.audioUrl || "").trim());
-                playerShareBtn.disabled = !signedIn || !hasAudio;
+                playerShareBtn.disabled = !signedIn || !hasAudio || sermonShareInProgress;
                 playerShareBtn.setAttribute("aria-disabled", playerShareBtn.disabled ? "true" : "false");
                 if (signedIn) {
                     playerShareBtn.setAttribute(
@@ -1030,37 +1025,24 @@
 
             function guessSermonPhotoFileName(photoUrl, blob) {
                 var type = String((blob && blob.type) || "").toLowerCase();
-                var fromUrl = String(photoUrl || "").split("?")[0].split("#")[0];
-                var extMatch = fromUrl.match(/\.([a-z0-9]{3,4})$/i);
-                var ext = extMatch ? extMatch[1].toLowerCase() : "";
-                if (type.indexOf("jpeg") >= 0 || type === "image/jpg" || ext === "jpg" || ext === "jpeg") {
-                    return "njc-sermon.jpg";
-                }
-                if (type.indexOf("webp") >= 0 || ext === "webp") {
-                    return "njc-sermon.webp";
-                }
-                if (type.indexOf("gif") >= 0 || ext === "gif") {
-                    return "njc-sermon.gif";
-                }
+                if (type === "image/jpeg" || type === "image/jpg") return "njc-sermon.jpg";
+                if (type === "image/webp") return "njc-sermon.webp";
+                if (type === "image/gif") return "njc-sermon.gif";
                 return "njc-sermon.png";
             }
 
             function fetchUploadedSermonPhotoBlob(photoUrl) {
-                return fetch(photoUrl, { mode: "cors", cache: "no-store" }).then(function (response) {
-                    if (!response || !response.ok) {
-                        throw new Error("photo-fetch-failed");
-                    }
+                var controller = new AbortController();
+                var timer = window.setTimeout(function () { controller.abort(); }, 12000);
+                return fetch(photoUrl, { mode: "cors", signal: controller.signal }).then(function (response) {
+                    if (!response || !response.ok) throw new Error("photo-fetch-failed");
                     return response.blob();
                 }).then(function (blob) {
-                    if (!blob || !blob.size) {
-                        throw new Error("photo-empty");
-                    }
-                    var type = String(blob.type || "").toLowerCase();
-                    if (type && type.indexOf("image/") !== 0) {
+                    if (!blob || !blob.size || !/^image\/(png|jpeg|jpg|webp|gif)$/i.test(blob.type)) {
                         throw new Error("photo-not-image");
                     }
                     return blob;
-                });
+                }).finally(function () { window.clearTimeout(timer); });
             }
 
             function blobFromUploadedSermonPhoto(photoImg) {
@@ -1211,13 +1193,47 @@
 
             function buildSermonShareImageBlob(opts) {
                 var config = opts || {};
-                var photoUrl = String(config.photoUrl || "").trim();
-                // Photo set → share that image only (never build a card).
-                // No photo → generate branded card.
-                if (/^https:\/\//i.test(photoUrl)) {
-                    return resolveUploadedSermonPhotoBlob(photoUrl);
+                if (/^https:\/\//i.test(config.photoUrl || "")) {
+                    // Same-origin proxy works even when Cloudflare/ImgBB/Archive blocks browser CORS.
+                    // Race it against the original URL; either returns the real uploaded poster.
+                    var direct = resolveUploadedSermonPhotoBlob(config.photoUrl);
+                    var proxy = fetchUploadedSermonPhotoBlob("/api/sermon-poster/" + config.hash);
+                    return Promise.any([direct, proxy]);
                 }
                 return Promise.resolve(buildGeneratedSermonShareCardBlob(config));
+            }
+
+            function prepareSermonShare(sermon) {
+                if (!sermon || !sermon.audioUrl) return null;
+                if (preparedSermonShare && preparedSermonShare.sermon === sermon) return preparedSermonShare;
+                var state = { sermon: sermon, pending: true, requested: false, blob: null, url: "" };
+                preparedSermonShare = state;
+                var fields = pickSermonDisplayFields(sermon, latestSermonsCard);
+                var photoUrl = getSermonPhotoUrl(sermon);
+                state.promise = ensureShareHashForSermon(sermon).then(function (hash) {
+                    state.url = buildSermonAppShareUrl(hash) || String(sermon.audioUrl).trim();
+                    return buildSermonShareImageBlob({
+                        hash: hash,
+                        title: fields.title,
+                        subtitle: fields.subtitle,
+                        speaker: String(sermon.speaker || "").trim(),
+                        dateLine: toPlayerDateLine(sermon, latestSermonsCard),
+                        photoUrl: photoUrl
+                    });
+                }).then(function (blob) {
+                    state.blob = blob;
+                }).catch(function () {
+                    // Never substitute a generic card for an existing uploaded poster.
+                }).finally(function () {
+                    state.pending = false;
+                    if (preparedSermonShare === state && currentSermon === sermon && state.requested && !playerOverlay.hidden) {
+                        showSermonShareFeedback(
+                            state.blob ? "sermons.sharePosterReadyTap" : "sermons.sharePosterUnavailableTap",
+                            state.blob ? "Poster ready. Tap Share again." : "Poster unavailable. Tap Share again to share the listening link."
+                        );
+                    }
+                });
+                return state;
             }
 
             function downloadSermonShareBlob(blob, fileName) {
@@ -1251,169 +1267,80 @@
             }
 
             function runSermonShare() {
-                if (!playerShareBtn || playerShareBtn.disabled || !currentSermon) {
+                if (!playerShareBtn || playerShareBtn.disabled || !currentSermon || !isSignedInUser()) return;
+                var sermon = currentSermon;
+                var state = prepareSermonShare(sermon);
+                if (!state) return;
+                if (state.pending) {
+                    state.requested = true;
+                    showSermonShareFeedback("sermons.sharePreparingPoster", "Preparing the poster. Please wait, then tap Share again.");
                     return;
                 }
-                var u = window.NjcAuth && typeof window.NjcAuth.getUser === "function" ? window.NjcAuth.getUser() : null;
-                if (!u || !u.uid) {
-                    return;
+                var fields = pickSermonDisplayFields(sermon, latestSermonsCard);
+                var speaker = String(sermon.speaker || "").trim();
+                // Existing feed uses bare names for both pastors.
+                if (/^(Simson|Abraham)$/i.test(speaker)) speaker = "Pastor " + speaker;
+                var title = fields.title || T("sermons.eyebrow", "Sermon", latestSermonsCard);
+                var caption = [
+                    title, fields.subtitle, speaker, toPlayerDateLine(sermon, latestSermonsCard),
+                    "New Jerusalem Church Belgium",
+                    T("sermons.shareListenNow", "▶ Listen now", latestSermonsCard),
+                    state.url || String(sermon.audioUrl).trim()
+                ].filter(Boolean).join("\n");
+                var blob = state.blob;
+                var fileName = guessSermonPhotoFileName(getSermonPhotoUrl(sermon), blob);
+                var payload = { text: caption };
+                var file = null;
+                if (blob && typeof File === "function") {
+                    file = new File([blob], fileName, { type: blob.type || "image/png" });
+                    if (canShareFilesPayload([file])) payload.files = [file];
                 }
-                var audioUrl = String(currentSermon.audioUrl || "").trim();
-                if (!audioUrl) {
-                    return;
-                }
-                var displayFields = pickSermonDisplayFields(currentSermon, latestSermonsCard);
-                var title = displayFields.title || T("sermons.eyebrow", "Sermon", latestSermonsCard);
-                var sub = displayFields.subtitle;
-                var dateLine = toPlayerDateLine(currentSermon, latestSermonsCard);
-                var previewParts = [dateLine];
-                if (sub) {
-                    previewParts.push(sub);
-                }
-                var preview = previewParts.filter(Boolean).join("\n");
-                var shareOpts = {
-                    labelKey: "sermons.shareSectionLabel",
-                    labelFallback: "Sermon",
-                    subtitle: title,
-                    body: preview,
-                    extraLineKeys: [
-                        { key: "sermons.shareListenNow", fallback: "▶ Listen now" }
-                    ],
-                    url: "",
-                    includeUrlInText: false,
-                    sourceElement: latestSermonsCard
-                };
-                var photoUrl = getSermonPhotoUrl(currentSermon);
-                var speakerName = String(currentSermon.speaker || "").trim();
 
-                function fallbackCopy(url) {
-                    shareOpts.url = url;
-                    shareOpts.includeUrlInText = false;
-                    var plainText = window.NjcEvents && typeof window.NjcEvents.buildSharePlainText === "function"
-                        ? window.NjcEvents.buildSharePlainText(shareOpts)
-                        : buildPlainShareText(T("sermons.shareSectionLabel", "Sermon", latestSermonsCard), title + (preview ? "\n\n" + preview : ""), "", T("sermons.shareListenNow", "▶ Listen now", latestSermonsCard));
-                    // One soft link line for clipboard (not duplicated).
-                    if (plainText && url && plainText.indexOf(url) < 0) {
-                        plainText = plainText + "\n\n" + url;
-                    }
-                    return copyTextToClipboard(plainText).then(function () {
-                        showSermonShareFeedback("sermons.shareLinkCopied", "Link copied. Paste it in chat or email to share.");
+                function feedback(key, message) {
+                    if (currentSermon === sermon) showSermonShareFeedback(key, message);
+                }
+                function copyFallback() {
+                    return copyTextToClipboard(caption).then(function () {
+                        feedback("sermons.shareLinkCopied", "Sermon details and link copied.");
                     }, function () {
-                        return copyTextToClipboard(url).then(function () {
-                            showSermonShareFeedback("sermons.shareLinkCopied", "Link copied. Paste it in chat or email to share.");
-                        }, function () {
-                            showSermonShareFeedback("sermons.shareFailed", "Could not share or copy. Try again.");
-                        });
+                        feedback("sermons.shareFailed", "Could not copy the sermon link. Try again.");
+                    });
+                }
+                function savePosterAndCaption() {
+                    // No silent text-only share if we have the actual image.
+                    var copied = copyTextToClipboard(caption).then(function () { return true; }, function () { return false; });
+                    downloadSermonShareBlob(blob, fileName);
+                    return copied.then(function (ok) {
+                        feedback(ok ? "sermons.sharePosterSaved" : "sermons.sharePosterSavedNoCopy",
+                            ok ? "Poster downloaded and caption copied. Attach the poster in WhatsApp and paste the caption."
+                               : "Poster downloaded. Attach it in WhatsApp and copy the listening link separately.");
                     });
                 }
 
-                function sharePayloadNow(sharePayload, url, blob, fileName) {
-                    if (typeof navigator !== "undefined" && navigator.share) {
-                        var p = navigator.share(sharePayload);
-                        if (p && typeof p.then === "function" && typeof p.catch === "function") {
-                            return p.catch(function (err) {
-                                if (err && err.name === "AbortError") {
-                                    return;
-                                }
-                                if (sharePayload && sharePayload.files && sharePayload.files.length) {
-                                    var textOnly = Object.assign({}, sharePayload);
-                                    delete textOnly.files;
-                                    return navigator.share(textOnly).catch(function (err2) {
-                                        if (err2 && err2.name === "AbortError") {
-                                            return;
-                                        }
-                                        if (blob) {
-                                            downloadSermonShareBlob(blob, fileName);
-                                            showSermonShareFeedback("sermons.shareDownloaded", "Sermon image downloaded. Share it on WhatsApp/Instagram.");
-                                            return;
-                                        }
-                                        return fallbackCopy(url);
-                                    });
-                                }
-                                if (blob) {
-                                    downloadSermonShareBlob(blob, fileName);
-                                    showSermonShareFeedback("sermons.shareDownloaded", "Sermon image downloaded. Share it on WhatsApp/Instagram.");
-                                    return;
-                                }
-                                return fallbackCopy(url);
-                            });
-                        }
-                        return Promise.resolve();
+                sermonShareInProgress = true;
+                syncSermonShareButton();
+                var result;
+                try {
+                    if (blob && !payload.files) {
+                        result = savePosterAndCaption();
+                    } else if (typeof navigator.share === "function") {
+                        if (!blob) feedback("sermons.sharePosterUnavailable", "Poster unavailable. Sharing the sermon link only.");
+                        // Keep the link in text so Android sends one WhatsApp image caption.
+                        // Call synchronously inside the actual tap (no awaited fetch or hash).
+                        result = navigator.share(payload);
+                    } else {
+                        result = copyFallback();
                     }
-                    if (blob) {
-                        downloadSermonShareBlob(blob, fileName);
-                        showSermonShareFeedback("sermons.shareDownloaded", "Sermon image downloaded. Share it on WhatsApp/Instagram.");
-                        return Promise.resolve();
-                    }
-                    return fallbackCopy(url);
+                } catch (error) {
+                    result = Promise.reject(error);
                 }
-
-                playerShareBtn.disabled = true;
-                if (photoUrl) {
-                    showSermonShareFeedback("sermons.sharePhotoReady", "Sharing sermon photo...");
-                } else {
-                    showSermonShareFeedback("sermons.shareGenerating", "Creating sermon image...");
-                }
-
-                ensureShareHashForSermon(currentSermon).then(function (shareId) {
-                    var url = buildSermonAppShareUrl(shareId);
-                    if (!url) {
-                        showSermonShareFeedback("sermons.shareFailed", "Could not share or copy. Try again.");
-                        return null;
-                    }
-                    shareOpts.url = url;
-                    shareOpts.includeUrlInText = false;
-                    var sharePayload = window.NjcEvents && typeof window.NjcEvents.shareContent === "function"
-                        ? window.NjcEvents.shareContent(shareOpts)
-                        : {
-                            title: T("sermons.shareSectionLabel", "Sermon", latestSermonsCard) + " — " + title,
-                            text: buildPlainShareText(
-                                T("sermons.shareSectionLabel", "Sermon", latestSermonsCard),
-                                title + (preview ? "\n\n" + preview : ""),
-                                "",
-                                T("sermons.shareListenNow", "▶ Listen now", latestSermonsCard)
-                            ),
-                            url: url
-                        };
-                    // Keep a single url field only — do not also paste the raw link into text
-                    // (WhatsApp otherwise shows the same link twice).
-                    if (sharePayload && sharePayload.url && sharePayload.text) {
-                        var rawUrl = String(sharePayload.url);
-                        sharePayload.text = String(sharePayload.text)
-                            .split(/\n{2,}/)
-                            .filter(function (part) {
-                                return String(part || "").trim() !== rawUrl;
-                            })
-                            .join("\n\n")
-                            .trim();
-                    }
-
-                    return buildSermonShareImageBlob({
-                        title: title,
-                        subtitle: sub,
-                        speaker: speakerName,
-                        dateLine: dateLine,
-                        photoUrl: photoUrl
-                    }).then(function (blob) {
-                        var fileName = photoUrl
-                            ? guessSermonPhotoFileName(photoUrl, blob)
-                            : "njc-sermon.png";
-                        var mime = (blob && blob.type) || (fileName.indexOf(".jpg") >= 0 ? "image/jpeg" : "image/png");
-                        if (typeof File === "function" && blob) {
-                            var file = new File([blob], fileName, { type: mime });
-                            if (canShareFilesPayload([file])) {
-                                var withImage = Object.assign({}, sharePayload, { files: [file] });
-                                return sharePayloadNow(withImage, url, blob, fileName);
-                            }
-                        }
-                        return sharePayloadNow(sharePayload, url, blob, fileName);
-                    }, function () {
-                        // Photo/card unavailable — text/link only (never invent a mixed card).
-                        return sharePayloadNow(sharePayload, url, null, "");
-                    });
+                Promise.resolve(result).catch(function (error) {
+                    if (error && error.name === "AbortError") return;
+                    return blob ? savePosterAndCaption() : copyFallback();
                 }).catch(function () {
-                    showSermonShareFeedback("sermons.shareFailed", "Could not share or copy. Try again.");
+                    feedback("sermons.shareFailed", "Could not share. Try again.");
                 }).finally(function () {
+                    sermonShareInProgress = false;
                     syncSermonShareButton();
                 });
             }
@@ -2183,6 +2110,8 @@
 
                 currentSermonIndex = index;
                 currentSermon = sermon;
+                clearSermonShareFeedback();
+                prepareSermonShare(sermon);
                 clearPlayerError();
                 setBuffering(true);
                 rememberRecentlyPlayed(sermon);

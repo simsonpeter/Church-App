@@ -2,30 +2,7 @@
  * Sermon share landing page for crawlers (WhatsApp, etc.): Open Graph meta + Listen action.
  * Vercel: GET /api/share/:hash  (also routed as /share/sermon/:hash via vercel.json)
  */
-const crypto = require("crypto");
-const https = require("https");
-
-function httpsGet(url) {
-    return new Promise(function (resolve, reject) {
-        https.get(url, function (res) {
-            var body = "";
-            res.on("data", function (chunk) {
-                body += chunk;
-            });
-            res.on("end", function () {
-                if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-                    resolve(body);
-                } else {
-                    reject(new Error("HTTP " + res.statusCode));
-                }
-            });
-        }).on("error", reject);
-    });
-}
-
-function sha256HexUtf8(str) {
-    return crypto.createHash("sha256").update(String(str), "utf8").digest("hex");
-}
+const { validHash, findSermon, photoUrl: getPhotoUrl, allowedPoster, SITE_ORIGIN } = require("../../lib/sermon-share");
 
 function escapeHtml(s) {
     return String(s || "")
@@ -40,78 +17,25 @@ function escapeAttr(s) {
     return escapeHtml(s).replace(/`/g, "&#96;");
 }
 
-function parseJsonArray(raw) {
-    try {
-        var j = JSON.parse(raw);
-        if (Array.isArray(j)) {
-            return j;
-        }
-        if (j && Array.isArray(j.entries)) {
-            return j.entries;
-        }
-    } catch (e) {
-        return [];
-    }
-    return [];
-}
-
-function findSermonByShareHash(merged, hash) {
-    var seen = {};
-    for (var i = 0; i < merged.length; i += 1) {
-        var item = merged[i];
-        if (!item || !item.title) {
-            continue;
-        }
-        var key = item.audioUrl
-            ? ("audio:" + item.audioUrl)
-            : ("title:" + item.title + "|" + String(item.date || ""));
-        if (seen[key]) {
-            continue;
-        }
-        seen[key] = true;
-        var au = String(item.audioUrl || "").trim();
-        if (au && sha256HexUtf8(au) === hash) {
-            return item;
-        }
-    }
-    return null;
-}
-
 module.exports = async function handler(req, res) {
     var hash = String((req.query && req.query.hash) || "").trim().toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(hash)) {
+    if (!validHash(hash)) {
         res.statusCode = 404;
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
         res.end("Not found");
         return;
     }
 
-    var proto = String(req.headers["x-forwarded-proto"] || "https").split(",")[0].trim() || "https";
-    var host = String(req.headers["x-forwarded-host"] || req.headers.host || "njcapp.vercel.app")
-        .split(",")[0]
-        .trim();
-    var siteOrigin = proto + "://" + host;
+    var siteOrigin = SITE_ORIGIN;
     var deepLink = siteOrigin + "/#sermons?s=" + hash;
     var sharePath = siteOrigin + "/share/sermon/" + hash;
-
-    var remoteUrl = "https://raw.githubusercontent.com/simsonpeter/njcbelgium/refs/heads/main/sermons.json";
-    var adminUrl = "https://mantledb.sh/v2/njc-belgium-admin-sermons/entries?ts=" + String(Date.now());
-
-    var remoteBody = "[]";
-    var adminBody = "[]";
-    try {
-        remoteBody = await httpsGet(remoteUrl);
-    } catch (e1) {
-        remoteBody = "[]";
+    var match = await findSermon(hash);
+    if (!match) {
+        res.statusCode = 404;
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        return res.end("Sermon not found. Please try again later.");
     }
-    try {
-        adminBody = await httpsGet(adminUrl);
-    } catch (e2) {
-        adminBody = "[]";
-    }
-
-    var merged = parseJsonArray(remoteBody).concat(parseJsonArray(adminBody));
-    var match = findSermonByShareHash(merged, hash);
 
     var title = match ? String(match.title || "").trim() : "";
     if (!title) {
@@ -119,21 +43,19 @@ module.exports = async function handler(req, res) {
     }
     var subtitle = match ? String(match.subtitle || "").trim() : "";
     var speaker = match ? String(match.speaker || "").trim() : "";
+    if (/^(Simson|Abraham)$/i.test(speaker)) speaker = "Pastor " + speaker;
     var dateStr = match && match.date ? String(match.date).trim() : "";
-    var photoUrl = match
-        ? String(match.photoUrl || match.coverImageUrl || match.imageUrl || "").trim()
-        : "";
-    if (!/^https:\/\//i.test(photoUrl)) {
-        photoUrl = "";
-    }
-    var ogImage = photoUrl || (siteOrigin + "/api/sermon-og/" + hash);
+    var photoUrl = getPhotoUrl(match);
+    var ogImage = photoUrl && allowedPoster(photoUrl)
+        ? siteOrigin + "/api/sermon-poster/" + hash
+        : photoUrl || (siteOrigin + "/api/sermon-og/" + hash);
 
     var descParts = [];
     if (dateStr) {
         descParts.push(dateStr);
     }
     if (speaker) {
-        descParts.push("Speaker: " + speaker);
+        descParts.push(speaker);
     }
     if (subtitle) {
         descParts.push(subtitle);
@@ -151,7 +73,9 @@ module.exports = async function handler(req, res) {
         "<meta property=\"og:description\" content=\"" + escapeAttr(description) + "\">" +
         "<meta property=\"og:url\" content=\"" + escapeAttr(sharePath) + "\">" +
         "<meta property=\"og:image\" content=\"" + escapeAttr(ogImage) + "\">" +
+        "<meta property=\"og:image:secure_url\" content=\"" + escapeAttr(ogImage) + "\">" +
         "<meta property=\"og:image:alt\" content=\"" + escapeAttr(title) + "\">" +
+        (photoUrl && photoUrl !== ogImage ? "<meta property=\"og:image\" content=\"" + escapeAttr(photoUrl) + "\">" : "") +
         "<meta name=\"twitter:card\" content=\"summary_large_image\">" +
         "<meta name=\"twitter:title\" content=\"" + escapeAttr(title) + "\">" +
         "<meta name=\"twitter:description\" content=\"" + escapeAttr(description) + "\">" +
@@ -175,6 +99,7 @@ module.exports = async function handler(req, res) {
         "</style></head><body>" +
         "<main class=\"card\">" +
         "<p class=\"eyebrow\">NJC Belgium · Sermon</p>" +
+        (photoUrl ? "<img src=\"" + escapeAttr(photoUrl) + "\" alt=\"Sermon poster\" style=\"width:100%;height:auto;border-radius:12px;margin-bottom:12px\">" : "") +
         "<h1>" + escapeHtml(title) + "</h1>" +
         "<p>" + escapeHtml(description) + "</p>" +
         "<div class=\"actions\">" +

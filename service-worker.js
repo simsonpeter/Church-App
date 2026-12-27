@@ -31,12 +31,12 @@ messaging.onBackgroundMessage(function (payload) {
     return self.registration.showNotification(title, options);
 });
 
-const APP_CACHE = "njc-app-cache-v467adminv5";
-const RUNTIME_CACHE = "njc-runtime-cache-v467adminv5";
+const APP_CACHE = "njc-app-cache-v468sermonshare";
+const RUNTIME_CACHE = "njc-runtime-cache-v468sermonshare";
 
 /** Shown in the in-app update dialog for this build (keep in sync when you ship). */
 const RELEASE_NOTES_SUMMARY =
-    "Admin V5: one-tap church member approval, simplified dashboard, and a membership request button in Profile.";
+    "Sermon sharing now prepares the poster for WhatsApp, includes the pastor, date and listening link, and improves link previews.";
 
 const CORE_ASSETS = [
     "./",
@@ -56,7 +56,7 @@ const CORE_ASSETS = [
     "./community-celebrations.js?v=20260411celemember",
     "./home-page.js?v=20261030njc2",
     "./events-page.js?v=20260414feedprobe1",
-    "./sermons-page.js?v=20261031sermonart1",
+    "./sermons-page.js?v=20261227sermonshare1",
     "./bible-page.js?v=20260618actstamil1",
     "./songbook-page.js?v=20260325u4",
     "./contact-page.js?v=20261031prayerv3",

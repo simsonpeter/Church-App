@@ -3,6 +3,13 @@
     "api/sermon-og/[hash].js": {
       "memory": 1024,
       "maxDuration": 20
+    },
+    "api/sermon-poster/[hash].js": {
+      "memory": 1024,
+      "maxDuration": 20
+    },
+    "api/share/[hash].js": {
+      "maxDuration": 15
     }
   },
   "rewrites": [
